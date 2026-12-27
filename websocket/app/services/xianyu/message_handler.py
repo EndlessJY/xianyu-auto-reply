@@ -14,6 +14,7 @@ from typing import Dict, Any, Optional, Callable
 from loguru import logger
 
 from .utils import safe_str
+from .xianyu_penalty_guard import handle_penalty_notice
 from common.utils.xianyu_official_accounts import is_xianyu_official_robot_user, normalize_goofish_user_id
 from common.utils.xianyu_utils import decrypt
 from common.utils.xianyu_message_parser import (
@@ -626,6 +627,9 @@ class MessageHandler:
                     return True
                 await self.mark_message_processed(message_id)
             
+            # 官方处罚通知：先停发并提醒主人，再走原有流程（本地补丁）
+            handle_penalty_notice(self.cookie_id, message)
+
             # 过滤平台系统提示 / 营销活动类消息（如"打气"任务提醒）：
             # 这类消息会命中 is_chat_message（含 reminderContent），但并非真实聊天，
             # 不触发自动回复，也不记录消息日志，直接跳过。

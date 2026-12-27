@@ -169,7 +169,7 @@ class AutoReplyLogsMixin:
         }
         await self._record_auto_reply_log(paused_log_payload)
 
-    def _spawn_send_status_writeback(self, log_id: int, waiters: list) -> None:
+    def _spawn_send_status_writeback(self, log_id: int, waiters: list, chat_id: str = "", item_id: str = "") -> None:
         """起后台任务：异步等待发送结果并回写日志的发送状态
 
         不阻塞自动回复主流程。优先用实例的任务追踪器创建任务，
@@ -179,7 +179,7 @@ class AutoReplyLogsMixin:
             log_id: 日志主键ID
             waiters: 本次发出消息的 (send_future, mid) 列表
         """
-        coro = self._writeback_send_status(log_id, waiters)
+        coro = self._writeback_send_status(log_id, waiters, chat_id, item_id)
         try:
             tracker = getattr(self.xianyu_instance, "_create_tracked_task", None)
             task = tracker(coro) if callable(tracker) else asyncio.create_task(coro)
@@ -195,7 +195,7 @@ class AutoReplyLogsMixin:
         for future, mid in waiters:
             self.xianyu_instance.discard_message_send_response(future, mid)
 
-    async def _writeback_send_status(self, log_id: int, waiters: list) -> None:
+    async def _writeback_send_status(self, log_id: int, waiters: list, chat_id: str = "", item_id: str = "") -> None:
         """等待各发送响应，按结果回写日志发送状态
 
         - 任一消息被服务端拦截（返回 reason）→ send_status=failed，记录失败原因
@@ -218,6 +218,16 @@ class AutoReplyLogsMixin:
                 logger.warning(
                     f"【{self.cookie_id}】自动回复发送被拦截 log_id={log_id}: {'；'.join(reasons)}"
                 )
+                # 本地补丁：平台异步拦截也推飞书 P1（非阻塞、失败吞掉、沿用会话+原因去重）
+                try:
+                    from app.services.xianyu.xianyu_owner_alert import notify_owner
+                    notify_owner(
+                        "⚠️ 闲鱼自动回复被平台拦截",
+                        f"回复已发出但被闲鱼拦截（{'；'.join(reasons)[:80]}），买家没有收到，请人工跟进",
+                        chat_id=chat_id, item_id=item_id, dedup_reason="send_rejected",
+                    )
+                except Exception as alert_exc:
+                    logger.warning(f"【{self.cookie_id}】拦截告警失败 log_id={log_id}: {alert_exc}")
             else:
                 await self.auto_reply_log_service.safe_update_send_status(log_id, "success", None)
         except Exception as e:

@@ -63,6 +63,28 @@ from common.utils.token_cache import TokenCacheValidity, classify_token_cache_va
 
 STARTUP_EXPIRED_CACHE_REFRESH_JITTER_SECONDS = 120
 
+
+def _mask_secret(value) -> str:
+    """日志掩码：只露前 8 位和长度，绝不打印明文 Token / Cookie / Device ID。"""
+    if value is None or value == "":
+        return "无"
+    text = str(value)
+    return f"{text[:8]}***(len={len(text)})"
+
+
+def _mask_cookie_names(cookies) -> str:
+    """只打印 cookie 名称列表与数量，不打印值。"""
+    try:
+        if isinstance(cookies, dict):
+            names = list(cookies.keys())
+        elif isinstance(cookies, (list, tuple)):
+            names = [str((c or {}).get("name", "?")) if isinstance(c, dict) else "?" for c in cookies]
+        else:
+            return f"<{type(cookies).__name__} 已脱敏>"
+        return f"{len(names)} 个: {', '.join(names[:30])}"
+    except Exception:
+        return "<已脱敏>"
+
 class CookieTokenManager:
     """Cookie/Token管理器"""
     
@@ -380,8 +402,8 @@ class CookieTokenManager:
         self.last_token_refresh_status = "success_from_cache"
         self.parent._using_expired_startup_token = False
         logger.info(f"【{self.cookie_id}】使用数据库缓存的Token和Device ID")
-        logger.info(f"【{self.cookie_id}】缓存Token: {cached_token}")
-        logger.info(f"【{self.cookie_id}】缓存Device ID: {cached_device_id}")
+        logger.info(f"【{self.cookie_id}】缓存Token: {_mask_secret(cached_token)}")
+        logger.info(f"【{self.cookie_id}】缓存Device ID: {_mask_secret(cached_device_id)}")
         if cached.get("expired_fallback"):
             reason = cached.get("expired_fallback_reason")
             if reason == "websocket_startup":
@@ -505,7 +527,7 @@ class CookieTokenManager:
 
                     # 打印要保存的x5sec值
                     cookies_dict = trans_cookies(self.cookies_str)
-                    logger.warning(f"【{self.cookie_id}】update_config_cookies保存的x5sec: {cookies_dict.get('x5sec', '无')[:80]}...")
+                    logger.warning(f"【{self.cookie_id}】update_config_cookies保存的x5sec: {_mask_secret(cookies_dict.get('x5sec'))}")
                     
                     # 使用 update_cookie_account_info 避免覆盖其他字段
                     success = await update_account_cookies_in_db(
@@ -825,7 +847,7 @@ class CookieTokenManager:
                 if success and cookies:
                     logger.info(f"【{self.cookie_id}】滑块验证成功，获取到新的cookies")
                     # 打印滑块验证返回的全部cookies
-                    logger.warning(f"【{self.cookie_id}】滑块验证返回的全部cookies: {cookies}")
+                    logger.warning(f"【{self.cookie_id}】滑块验证返回的cookies: {_mask_cookie_names(cookies)}")
                     
                     # 更新风控日志为成功状态
                     captcha_duration = time.time() - captcha_start_time
@@ -908,7 +930,7 @@ class CookieTokenManager:
                         self.cookies = updated_cookies
                         
                         # 打印更新后的x5sec值
-                        logger.warning(f"【{self.cookie_id}】准备保存到数据库的x5sec: {updated_cookies.get('x5sec', '无')}")
+                        logger.warning(f"【{self.cookie_id}】准备保存到数据库的x5sec: {_mask_secret(updated_cookies.get('x5sec'))}")
 
                         if not await self.update_config_cookies():
                             raise RuntimeError("滑块Cookie写回数据库失败")
@@ -1303,7 +1325,7 @@ class CookieTokenManager:
                 self.last_token_refresh_time = time.time()
                 self.parent.last_message_received_time = 0
                 logger.warning(f"【{self.cookie_id}】Token刷新成功，已重置消息接收时间标识")
-                logger.info(f"【{self.cookie_id}】Token刷新成功，新Token: {new_token}")
+                logger.info(f"【{self.cookie_id}】Token刷新成功，新Token: {_mask_secret(new_token)}")
                 self.last_token_refresh_status = "success"
                 # 必须在 _set_cached_token 覆盖 _cached_token_in_use 前捕获，否则永远为 False
                 token_changed = new_token != self._cached_token_in_use

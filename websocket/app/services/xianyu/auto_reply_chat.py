@@ -7,8 +7,24 @@ from typing import Any, Dict, List
 from loguru import logger
 
 from app.services.xianyu.api_keyword_handler import ApiKeywordHandler
-from app.services.xianyu.rate_service import check_item_belongs_to_account
+from app.services.xianyu.rate_service import ITEM_FOREIGN, ITEM_OFF_SALE_OWNED, classify_item_ownership
+from app.services.xianyu.xianyu_owner_alert import ALERT_SKIP_REASONS, notify_owner
+
+# 本地补丁：同一会话激活指引图短窗去重（发试用码那一轮只发 1 张；买家明确说没收到图时不受限，可补发）
+_GUIDE_IMG_SENT_AT: dict = {}
+GUIDE_IMG_DEDUP_SECONDS = 180
+GUIDE_IMG_RESEND_RE = r"(没收到|没看到|看不到|没有图|再发|重发|图呢|图片呢|哪里有图)"
+
+
+def _guide_img_allowed(chat_id: str, buyer_text: str, now: float | None = None) -> bool:
+    import re as _re, time as _t
+    now = _t.time() if now is None else now
+    last = _GUIDE_IMG_SENT_AT.get(str(chat_id))
+    if last is None or now - last >= GUIDE_IMG_DEDUP_SECONDS:
+        return True
+    return bool(_re.search(GUIDE_IMG_RESEND_RE, buyer_text or ""))
 from app.services.xianyu.resource_manager import pause_manager
+from common.db.session import async_session_maker
 from common.utils.xianyu_official_accounts import is_xianyu_system_notification_user, normalize_goofish_user_id
 
 
@@ -72,7 +88,7 @@ class AutoReplyChatMixin:
                 skip_notify_keywords = await self.get_filter_keywords('skip_notify')
                 should_skip_notification = self.should_skip_notify(send_message, skip_notify_keywords)
                 if not should_skip_notification:
-                    self._queue_notification(
+                    await self._send_notification(
                         send_user_name=send_user_name,
                         send_user_id=send_user_id,
                         send_message=send_message,
@@ -92,7 +108,7 @@ class AutoReplyChatMixin:
                 skip_notify_keywords = await self.get_filter_keywords('skip_notify')
                 should_skip_notification = self.should_skip_notify(send_message, skip_notify_keywords)
                 if not should_skip_notification:
-                    self._queue_notification(
+                    await self._send_notification(
                         send_user_name=send_user_name,
                         send_user_id=send_user_id,
                         send_message=send_message,
@@ -105,9 +121,21 @@ class AutoReplyChatMixin:
             # 4. 检查商品是否属于当前账号
             # 只有商品ID存在时才检查归属，商品ID不存在则继续执行原有逻辑
             if item_id:
-                belongs_to_account = await check_item_belongs_to_account(self.cookie_id, item_id)
-                self._merge_log_context(log_payload, belongs_to_account=belongs_to_account)
-                if not belongs_to_account:
+                try:
+                    item_ownership = await classify_item_ownership(self.cookie_id, item_id)
+                except Exception as own_exc:  # noqa: BLE001
+                    # 归属查询异常：不能当成他人商品静默，跳过本条并提醒主人人工看一眼
+                    logger.error(f"【{self.cookie_id}】商品 {item_id} 归属查询异常，跳过自动回复: {type(own_exc).__name__}: {own_exc}")
+                    log_payload["process_status"] = "skipped"
+                    log_payload["decision_reason"] = "item_ownership_error"
+                    log_payload["error_message"] = f"{type(own_exc).__name__}: {own_exc}"[:500]
+                    return
+                self._merge_log_context(
+                    log_payload,
+                    belongs_to_account=item_ownership != ITEM_FOREIGN,
+                    item_ownership=item_ownership,
+                )
+                if item_ownership == ITEM_FOREIGN:
                     logger.info(f"【{self.cookie_id}】商品 {item_id} 不属于当前账号，跳过自动回复")
                     log_payload["process_status"] = "skipped"
                     log_payload["decision_reason"] = "item_not_belong"
@@ -115,7 +143,7 @@ class AutoReplyChatMixin:
                     skip_notify_keywords = await self.get_filter_keywords('skip_notify')
                     should_skip_notification = self.should_skip_notify(send_message, skip_notify_keywords)
                     if not should_skip_notification:
-                        self._queue_notification(
+                        await self._send_notification(
                             send_user_name=send_user_name,
                             send_user_id=send_user_id,
                             send_message=send_message,
@@ -124,6 +152,8 @@ class AutoReplyChatMixin:
                             msg_time=msg_time,
                         )
                     return
+                if item_ownership == ITEM_OFF_SALE_OWNED:
+                    logger.info(f"【{self.cookie_id}】商品 {item_id} 是本店已下架商品，放行 AI 回复并引导买家看在售新链接")
             # 商品ID不存在时继续执行原有逻辑
 
             # 保存买家和商品上下文。人工回复消息只会携带卖家自己的 ID，
@@ -141,6 +171,21 @@ class AutoReplyChatMixin:
                 log_payload["decision_reason"] = "duplicate_message"
                 return
             
+            # 5.5 检查本地持久化静默会话列表（主人指定暂时不自动回复的买家）
+            try:
+                import json as _mjson
+                from app.services.xianyu.ops_config import STATE_DIR as _OPS_STATE_DIR
+                _mute_file = _OPS_STATE_DIR / "muted_chats.json"
+                if _mute_file.exists():
+                    _mdata = _mjson.loads(_mute_file.read_text())
+                    if str(chat_id) in _mdata.get("chat_ids", []) or str(send_user_id) in _mdata.get("user_ids", []):
+                        logger.info(f"【{self.cookie_id}】会话 {chat_id} / 买家 {send_user_id} 在静默列表内，跳过所有自动回复")
+                        log_payload["process_status"] = "skipped"
+                        log_payload["decision_reason"] = "muted_chat"
+                        return
+            except Exception as _me:
+                logger.warning(f"读取 muted_chats.json 异常: {_me}")
+
             # 6. 检查消息过滤(跳过自动回复)
             skip_reply_keywords = await self.get_filter_keywords('skip_reply')
             logger.info(f"【{self.cookie_id}】消息过滤关键词: {skip_reply_keywords}")
@@ -191,7 +236,7 @@ class AutoReplyChatMixin:
                         logger.info(f"【{self.cookie_id}】自动回复延迟结束，但检测到会话 {chat_id} 已被人工介入暂停，放弃发送回复")
                         log_payload["process_status"] = "skipped"
                         if log_payload.get("reply_strategy") == "ai" or (
-                            isinstance(reply, dict) and reply.get("_reply_mode") == "api_keyword"
+                            isinstance(reply, dict) and reply.get("_reply_mode") in ("external_contact", "api_keyword")
                         ):
                             await self._unmark_chat_processed(chat_id, send_message)
                         log_payload["decision_reason"] = "chat_paused_after_delay"
@@ -208,6 +253,46 @@ class AutoReplyChatMixin:
                         send_results = await api_handler.run(reply["config"], send_message)
                         if log_payload.get("_api_keyword_error") or log_payload.get("process_status") == "skipped":
                             await self._unmark_chat_processed(chat_id, send_message)
+                    elif isinstance(reply, dict) and reply.get("_reply_mode") == "external_contact":
+                        try:
+                            external_result = await self.xianyu_instance.send_raw_message(
+                                websocket=websocket,
+                                message=reply.get("message"),
+                            )
+                        except Exception as send_exc:  # noqa: BLE001
+                            external_result = {
+                                "success": False,
+                                "mode": "external_contact",
+                                "error_message": str(send_exc),
+                            }
+                        send_results.append(
+                            external_result
+                            or self._build_empty_send_result("external_contact", "remote_location_message")
+                        )
+                        if not external_result or not external_result.get("success"):
+                            await self._unmark_chat_processed(chat_id, send_message)
+                        if (
+                            external_result
+                            and external_result.get("success")
+                            and reply.get("reply_once")
+                            and chat_id
+                        ):
+                            try:
+                                async with async_session_maker() as record_session:
+                                    await self._record_user_replied(
+                                        record_session,
+                                        self.cookie_id,
+                                        chat_id,
+                                        reply.get("settings_item_id"),
+                                    )
+                                logger.info(
+                                    f"【{self.cookie_id}】记录站外联系方式默认回复: "
+                                    f"chat_id={chat_id}, item_id={reply.get('settings_item_id')}"
+                                )
+                            except Exception as record_exc:  # noqa: BLE001
+                                logger.warning(
+                                    f"【{self.cookie_id}】记录站外联系方式 reply_once 失败: {record_exc}"
+                                )
                     elif reply.startswith("__IMAGE_SEND__"):
                         # 解析图片发送指令：去掉前缀后格式为 |类型标识|image_url
                         content = reply.replace("__IMAGE_SEND__", "")
@@ -278,7 +363,11 @@ class AutoReplyChatMixin:
                                 )
                             )
                     else:
-                        # 普通文本消息，支持分隔符拆分
+                        # 普通文本消息，支持分隔符拆分；若含 [[SEND_GUIDE_IMG]] 则紧随文本通过活 WebSocket 发送激活指引图
+                        need_send_guide_img = isinstance(reply, str) and ("[[SEND_GUIDE_IMG]]" in reply)
+                        if need_send_guide_img:
+                            reply = reply.replace("[[SEND_GUIDE_IMG]]", "").strip()
+                            log_payload["reply_text"] = reply
 
                         async def check_ai_send() -> bool:
                             """逐段发送前核对人工接管状态。"""
@@ -296,6 +385,51 @@ class AutoReplyChatMixin:
                         )
                         if not send_results and log_payload.get("decision_reason") == "chat_paused_after_delay":
                             await self._unmark_chat_processed(chat_id, send_message)
+                        elif need_send_guide_img and send_results and not is_reply_paused() and not _guide_img_allowed(chat_id, send_message):
+                            logger.info(f"【{self.cookie_id}】会话 {chat_id} {GUIDE_IMG_DEDUP_SECONDS}s 内已发过激活指引图，本轮不重复发")
+                            log_payload["context_snapshot"]["guide_img_dedup_skipped"] = True
+                        elif need_send_guide_img and send_results and not is_reply_paused():
+                            import os as _os
+                            from app.services.xianyu.ops_config import load_ops_runtime_config as _load_ops_cfg
+                            _ops_cfg = _load_ops_cfg()
+                            guide_cdn = (
+                                _os.environ.get("XIANYU_GUIDE_IMAGE_CDN_URL")
+                                or str(_ops_cfg.get("guide_image_cdn_url") or "")
+                            ).strip()
+                            guide_local = (
+                                _os.environ.get("XIANYU_GUIDE_IMAGE_LOCAL_PATH")
+                                or str(_ops_cfg.get("guide_image_local_path") or "")
+                            ).strip()
+                            img_res = None
+                            if guide_cdn:
+                                img_res = await self.xianyu_instance.send_image_msg(
+                                    websocket=websocket,
+                                    chat_id=chat_id,
+                                    send_user_id=send_user_id,
+                                    image_url=guide_cdn,
+                                )
+                            if not (img_res and img_res.get("success")) and guide_local:
+                                if guide_cdn:
+                                    logger.warning(f"【{self.cookie_id}】CDN 激活指引图发送失败，回退本地重传: {img_res}")
+                                img_res = await self.xianyu_instance.send_image_msg(
+                                    websocket=websocket,
+                                    chat_id=chat_id,
+                                    send_user_id=send_user_id,
+                                    image_url=guide_local,
+                                )
+                            if img_res and img_res.get("success"):
+                                import time as _t
+                                _GUIDE_IMG_SENT_AT[str(chat_id)] = _t.time()
+                            if img_res:
+                                send_results.append(img_res)
+                                log_payload["reply_image_url"] = img_res.get("image_url") or guide_cdn
+                            if not (img_res and img_res.get("success")):
+                                notify_owner(
+                                    title="⚠️ 闲鱼激活指引图发送失败",
+                                    reason="CDN 与本地重传均失败，买家可能没收到激活指引图，请人工补发",
+                                    chat_id=chat_id, item_id=item_id, dedup_reason="guide_img_failed",
+                                )
+                            logger.info(f"【{self.cookie_id}】已通过活 WebSocket 同步发送激活指引图: ok={bool(img_res and img_res.get('success'))}")
             
             else:
                 log_payload["process_status"] = "skipped"
@@ -344,7 +478,7 @@ class AutoReplyChatMixin:
                 # API文本已发出，但回执等待期间被人工暂停，确认阶段仍记为跳过。
                 log_payload.update(process_status="skipped", decision_reason="chat_paused_after_delay")
             
-            # 7. 受理消息通知(检查是否需要跳过)，不等待渠道发送或重试。
+            # 7. 发送消息通知(检查是否需要跳过)
             skip_notify_keywords = await self.get_filter_keywords('skip_notify')
             should_skip_notification = self.should_skip_notify(send_message, skip_notify_keywords)
             self._merge_log_context(
@@ -354,7 +488,7 @@ class AutoReplyChatMixin:
             )
             
             if not should_skip_notification:
-                notification_queued = self._queue_notification(
+                await self._send_notification(
                     send_user_name=send_user_name,
                     send_user_id=send_user_id,
                     send_message=send_message,
@@ -362,7 +496,6 @@ class AutoReplyChatMixin:
                     item_id=item_id,
                     msg_time=msg_time,
                 )
-                self._merge_log_context(log_payload, notification_queued=notification_queued)
             
         except asyncio.CancelledError:
             if ai_waiting_to_send:
@@ -416,9 +549,13 @@ class AutoReplyChatMixin:
                     and not log_payload["context_snapshot"].get("ai_pre_reply")
                 )
                 log_id = None if should_skip_final_log else await self._record_auto_reply_log(log_payload)
+                self._alert_owner_if_unreplied(log_payload, log_payload.get("chat_id") or "", log_payload.get("item_id") or "")
                 # 若消息已发出且日志写入成功，起后台任务异步等待发送结果并回写状态
                 if log_id and pending_send_waiters:
-                    self._spawn_send_status_writeback(log_id, pending_send_waiters)
+                    self._spawn_send_status_writeback(
+                        log_id, pending_send_waiters,
+                        log_payload.get("chat_id") or "", log_payload.get("item_id") or "",
+                    )
                     writeback_started = True
                 if receipt_wait_cancelled is not None:
                     raise receipt_wait_cancelled
@@ -436,3 +573,23 @@ class AutoReplyChatMixin:
                             await api_handler.close()
                 finally:
                     self._reply_trace_var.reset(reply_trace_token)
+
+    def _alert_owner_if_unreplied(self, log_payload: Dict[str, Any], chat_id: str, item_id: str) -> None:
+        """买家消息没被自动回复（失败 / 异常跳过）时提醒主人。绝不抛异常、不阻塞。"""
+        try:
+            status = log_payload.get("process_status")
+            reason = log_payload.get("decision_reason") or ""
+            if status == "failed" or log_payload.get("send_status") == "failed":
+                notify_owner(
+                    title="⚠️ 闲鱼自动回复失败",
+                    reason=f"自动回复处理或发送失败（{reason or 'failed'}），买家消息可能未被回复",
+                    chat_id=chat_id, item_id=item_id, dedup_reason=f"failed:{reason}",
+                )
+            elif status == "skipped" and reason in ALERT_SKIP_REASONS:
+                notify_owner(
+                    title="🔔 闲鱼有买家消息未自动回复",
+                    reason=ALERT_SKIP_REASONS[reason],
+                    chat_id=chat_id, item_id=item_id, dedup_reason=f"skipped:{reason}",
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"【{self.cookie_id}】未回复提醒钩子异常（已忽略）: {type(e).__name__}: {e}")

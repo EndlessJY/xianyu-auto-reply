@@ -18,22 +18,106 @@ from loguru import logger
 from common.utils.xianyu_utils import generate_sign
 
 
+from app.services.xianyu.ops_config import STATE_DIR
+
+OWNED_ITEMS_HISTORY_FILE = str(STATE_DIR / "owned_items_history.json")
+PUBLISHED_REGISTRY_FILE = str(STATE_DIR / "xianyu_published_registry.json")
+
+ITEM_ON_SALE = "on_sale"
+ITEM_OFF_SALE_OWNED = "off_sale_owned"
+ITEM_FOREIGN = "foreign"
+
+
+def _item_in_local_history(account_id: str, item_id: str) -> bool:
+    """本地登记的本店历史商品（只追加不删除）。文件不存在视为未命中；文件损坏抛异常。"""
+    import os
+    if os.path.exists(OWNED_ITEMS_HISTORY_FILE):
+        with open(OWNED_ITEMS_HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if item_id in (data.get(str(account_id)) or {}):
+            return True
+    if os.path.exists(PUBLISHED_REGISTRY_FILE):
+        with open(PUBLISHED_REGISTRY_FILE, "r", encoding="utf-8") as f:
+            reg = json.load(f)
+        if item_id in (reg.get("items") or {}):
+            return True
+    return False
+
+
+async def classify_item_ownership(account_id: str, item_id: str) -> str:
+    """三态商品归属：on_sale（本号在售）/ off_sale_owned（本号已下架）/ foreign（他人商品）。
+
+    查询出错时直接抛出异常，由调用方决定跳过并告警，绝不静默当作 foreign。
+    """
+    if not account_id or not item_id:
+        raise ValueError(f"归属查询参数为空: account_id={account_id!r}, item_id={item_id!r}")
+    item_id = str(item_id).strip()
+
+    from common.db.session import async_session_maker
+    from common.models.xy_catalog_item import XYCatalogItem
+    from common.models.xy_account import XYAccount
+    from sqlalchemy import select, text
+
+    async with async_session_maker() as session:
+        row = (await session.execute(
+            select(XYAccount.id, XYAccount.owner_id).where(XYAccount.account_id == account_id)
+        )).first()
+        if not row:
+            raise LookupError(f"账号 {account_id} 不存在")
+        account_pk, owner_id = row[0], row[1]
+
+        on_sale = (await session.execute(
+            select(XYCatalogItem.id).where(
+                XYCatalogItem.account_pk == account_pk,
+                XYCatalogItem.item_id == item_id,
+            ).limit(1)
+        )).first()
+        if on_sale:
+            return ITEM_ON_SALE
+
+        if _item_in_local_history(account_id, item_id):
+            return ITEM_OFF_SALE_OWNED
+
+        hit = (await session.execute(text(
+            "SELECT 1 FROM xy_publish_logs WHERE account_id = :acc AND item_id = :iid "
+            "UNION ALL SELECT 1 FROM xy_cards WHERE user_id = :uid AND item_id = :iid "
+            "UNION ALL SELECT 1 FROM xy_card_item_relations WHERE user_id = :uid AND item_id = :iid "
+            "LIMIT 1"
+        ), {"acc": str(account_id), "iid": item_id, "uid": owner_id})).first()
+        if hit:
+            return ITEM_OFF_SALE_OWNED
+    return ITEM_FOREIGN
+
+
 async def check_item_belongs_to_account(account_id: str, item_id: str) -> bool:
-    """检查商品是否属于指定账号
-    
-    通过查询xy_catalog_items表，判断商品是否属于当前账号
-    
+    """检查商品是否属于指定账号（兼容旧调用：自动评价、确认收货消息）
+
+    本号在售或本号已下架的历史商品都算本店商品；查询出错时返回 False（与旧行为一致：跳过）。
+
     Args:
         account_id: 账号ID（cookie_id）
         item_id: 商品ID
-        
+
     Returns:
         True表示商品属于该账号，False表示不属于
     """
     if not account_id or not item_id:
         logger.warning(f"检查商品归属失败: account_id={account_id}, item_id={item_id} 参数为空")
         return False
-    
+    try:
+        ownership = await classify_item_ownership(account_id, item_id)
+        if ownership == ITEM_FOREIGN:
+            logger.info(f"商品 {item_id} 不属于账号 {account_id}，跳过评价")
+        return ownership in (ITEM_ON_SALE, ITEM_OFF_SALE_OWNED)
+    except Exception as e:
+        logger.error(f"检查商品归属失败: account_id={account_id}, item_id={item_id}, error={e}")
+        return False
+
+
+async def _legacy_check_item_in_catalog(account_id: str, item_id: str) -> bool:
+    """旧版仅查在售表的实现（保留备查，不再被调用）。"""
+    if not account_id or not item_id:
+        return False
     try:
         from common.db.session import async_session_maker
         from common.models.xy_catalog_item import XYCatalogItem

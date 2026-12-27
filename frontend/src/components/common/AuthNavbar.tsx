@@ -7,7 +7,7 @@
  */
 import { Link, useLocation } from 'react-router-dom'
 import { useState, useEffect } from 'react'
-import { Home, Key, RefreshCw, Monitor, Menu, X, MessageSquare, Code2, Sun, Moon, Info, LogIn, Terminal, Unlock } from 'lucide-react'
+import { Menu, X, MessageSquare, Sun, Moon, LogIn } from 'lucide-react'
 import { getDefaultLoginBrandingSettings, LOGIN_BRANDING_UPDATED_EVENT } from '@/api/settings'
 import { getLoginBrandingSettings } from '@/api/auth'
 import type { LoginBrandingSettings } from '@/types'
@@ -15,21 +15,10 @@ import { cn } from '@/utils/cn'
 import { initializeThemeMode, toggleThemeMode } from '@/utils/theme'
 
 /** 判断当前是否为线上正式环境 */
-const isOnlineEnv = () => {
-  return window.location.hostname === 'xy.zhinianboke.com'
-}
+const isOnlineEnv = () => false
 
 /** 导航菜单项定义 */
-const NAV_ITEMS = [
-  { path: '/', label: '首页', icon: Home, hideOnLocal: false },
-  { path: '/self-unblock', label: '自助解封', icon: Unlock, hideOnLocal: false },
-  { path: '/online-install', label: '在线安装', icon: Terminal, hideOnLocal: false },
-  { path: '/get-activation', label: '获取激活码', icon: Key, hideOnLocal: true },
-  { path: '/renew-activation', label: '激活码续期', icon: RefreshCw, hideOnLocal: true },
-  { path: '/get-local-version', label: '获取本地版', icon: Monitor, hideOnLocal: true },
-  { path: '/get-source-code', label: '获取源码', icon: Code2, hideOnLocal: true },
-  { path: '/about-public', label: '关于', icon: Info, hideOnLocal: false },
-]
+const NAV_ITEMS: Array<{ path: string; label: string; icon: any; hideOnLocal: boolean }> = []
 
 interface AuthNavbarProps {
   systemName?: string
@@ -103,7 +92,7 @@ export function AuthNavbar({ systemName }: AuthNavbarProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const resolvedSystemName = usePublicSystemName(systemName)
   const online = isOnlineEnv()
-  /** 根据当前环境过滤菜单项：仅线上正式环境(xy.zhinianboke.com)显示受域名限制的菜单 */
+  /** 根据当前环境过滤菜单项：仅线上正式环境(127.0.0.1:9000)显示受域名限制的菜单 */
   const filteredItems = NAV_ITEMS.filter(item => !item.hideOnLocal || online)
 
   // 主题切换（统一在 Navbar 内管理，避免各页面重复实现和遮挡手机端汉堡菜单）

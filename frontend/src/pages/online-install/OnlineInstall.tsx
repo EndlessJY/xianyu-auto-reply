@@ -9,7 +9,7 @@ import type { InstallConnection } from '@/api/onlineInstall'
 import { cn } from '@/utils/cn'
 import { useOnlineInstall } from './useOnlineInstall'
 
-const INSTALL_COMMAND = "curl -fsSL https://xy-update.zhinianboke.com/deploy.sh | sed 's/\\r$//' | bash"
+const INSTALL_COMMAND = ""
 
 type InstallForm = Omit<InstallConnection, 'auth_method'> & {
   auth_method: 'password' | 'private_key'

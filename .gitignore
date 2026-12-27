@@ -275,3 +275,22 @@ AGENTS.md
 # 本地需求文件（不纳入版本管理）
 # ------------------------------------------
 /需求.txt
+
+# ------------------------------------------
+# 本地运行时数据、PID、日志、前端静态产物、环境配置与凭据（严禁入库）
+# ------------------------------------------
+data_shared/
+native_pids/
+native_logs/
+websocket/static
+websocket/static/
+backend-web/static/uploads/
+.venv/
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*cookie*.json
+*cookies*.json
