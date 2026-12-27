@@ -16,6 +16,7 @@ import asyncio
 import json
 import time
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import httpx
@@ -899,7 +900,6 @@ class AIReplyEngine:
 
         # 2) 免费试用领取状态（跨商品防重认知）
         try:
-            from pathlib import Path
             trial_path = Path(ISSUED_TRIALS_FILE)
             if trial_path.exists():
                 trial_data = json.loads(trial_path.read_text(encoding="utf-8"))
@@ -1427,7 +1427,6 @@ class AIReplyEngine:
     async def _lookup_owned_item_title(self, cookie_id: str, item_id: str) -> str:
         try:
             from app.services.xianyu.rate_service import OWNED_ITEMS_HISTORY_FILE
-            from pathlib import Path
             p = Path(OWNED_ITEMS_HISTORY_FILE)
             if p.exists():
                 rec = (json.loads(p.read_text(encoding="utf-8")).get(str(cookie_id)) or {}).get(str(item_id)) or {}
@@ -1507,7 +1506,6 @@ class AIReplyEngine:
         if not uid:
             return False
         try:
-            from pathlib import Path
             p = Path(ISSUED_TRIALS_FILE)
             if p.exists() and uid in ((json.loads(p.read_text(encoding="utf-8")).get("users")) or {}):
                 return True
